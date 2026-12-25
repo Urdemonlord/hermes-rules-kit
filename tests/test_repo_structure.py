@@ -1,0 +1,205 @@
+"""Structural tests for the skill library.
+
+Stdlib only. Run from the repo root:
+
+    python3 -m unittest discover -s tests -v
+
+These tests pin the contract the README and skills/README.md sell:
+every skill directory is one installable unit with valid frontmatter,
+the index lists exactly the skills on disk, presets only reference
+skills that exist, and relative links resolve.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKILLS_DIR = ROOT / "skills"
+
+
+def skill_dirs():
+    return sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir())
+
+
+def parse_frontmatter(text):
+    """Parse the small YAML subset skill frontmatter uses.
+
+    Handles `key: value`, quoted values, and block scalars (`>` / `|`)
+    with indented continuation lines. Only top-level keys are returned.
+    Returns (fields, body) or (None, text) when there is no frontmatter.
+    """
+    match = re.match(r"---\n(.*?)\n---\n?", text, re.S)
+    if not match:
+        return None, text
+    fields = {}
+    lines = match.group(1).splitlines()
+    i = 0
+    while i < len(lines):
+        key_match = re.match(r"^([A-Za-z_-]+):\s*(.*)$", lines[i])
+        if not key_match:
+            i += 1
+            continue
+        key, value = key_match.group(1), key_match.group(2).strip()
+        if value in (">", "|", ">-", "|-"):
+            parts = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                parts.append(lines[i].strip())
+                i += 1
+            fields[key] = " ".join(p for p in parts if p)
+            continue
+        fields[key] = value.strip("\"'")
+        i += 1
+    return fields, text[match.end():]
+
+
+def strip_code(text):
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    return re.sub(r"`[^`\n]*`", "", text)
+
+
+class FrontmatterParserTest(unittest.TestCase):
+    """The validator itself, on synthetic input."""
+
+    def test_plain_and_quoted_values(self):
+        fields, body = parse_frontmatter(
+            '---\nname: demo\ndescription: "Does a thing."\n---\n# Demo\n'
+        )
+        self.assertEqual(fields["name"], "demo")
+        self.assertEqual(fields["description"], "Does a thing.")
+        self.assertIn("# Demo", body)
+
+    def test_block_scalar_description(self):
+        fields, _ = parse_frontmatter(
+            "---\nname: demo\ndescription: >\n  First line\n  second line.\nversion: 1.0.0\n---\n# Demo\n"
+        )
+        self.assertEqual(fields["description"], "First line second line.")
+        self.assertEqual(fields["version"], "1.0.0")
+
+    def test_missing_frontmatter_returns_none(self):
+        fields, _ = parse_frontmatter("# No frontmatter\n")
+        self.assertIsNone(fields)
+
+
+class SkillStructureTest(unittest.TestCase):
+    def test_skill_library_is_not_empty(self):
+        self.assertGreater(len(skill_dirs()), 0)
+
+    def test_every_skill_has_skill_md(self):
+        for skill in skill_dirs():
+            with self.subTest(skill=skill.name):
+                self.assertTrue((skill / "SKILL.md").is_file())
+
+    def test_frontmatter_name_matches_directory(self):
+        for skill in skill_dirs():
+            with self.subTest(skill=skill.name):
+                fields, _ = parse_frontmatter(
+                    (skill / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+                )
+                self.assertIsNotNone(fields, "missing frontmatter")
+                self.assertEqual(fields.get("name"), skill.name)
+
+    def test_frontmatter_description_is_present(self):
+        for skill in skill_dirs():
+            with self.subTest(skill=skill.name):
+                fields, _ = parse_frontmatter(
+                    (skill / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+                )
+                self.assertIsNotNone(fields, "missing frontmatter")
+                description = fields.get("description", "")
+                self.assertGreaterEqual(
+                    len(description), 10, "description missing or too short to trigger on"
+                )
+
+    def test_skill_body_has_heading_and_content(self):
+        for skill in skill_dirs():
+            with self.subTest(skill=skill.name):
+                _, body = parse_frontmatter(
+                    (skill / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+                )
+                self.assertRegex(body, r"(?m)^# ")
+                self.assertGreater(len(body.strip()), 50)
+
+    def test_referenced_support_files_exist(self):
+        # check.sh only warns on dangling references/ links; a published
+        # skill must not point at a file this repo does not ship.
+        # scripts/ and templates/ mentions are excluded on purpose: skills
+        # also name scripts in the target project, which this repo cannot
+        # ship or verify.
+        pattern = re.compile(r"references/[A-Za-z0-9._-]+\.(?:md|sh|py)")
+        for skill in skill_dirs():
+            text = (skill / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+            for ref in sorted(set(pattern.findall(text))):
+                with self.subTest(skill=skill.name, ref=ref):
+                    self.assertTrue((skill / ref).exists(), f"{skill.name} references missing {ref}")
+
+
+class IndexAndPresetTest(unittest.TestCase):
+    def test_index_lists_exactly_the_skills_on_disk(self):
+        index = (SKILLS_DIR / "INDEX.md").read_text(encoding="utf-8")
+        listed = set(re.findall(r"(?m)^- \*\*([a-z0-9-]+)\*\*", index))
+        on_disk = {p.name for p in skill_dirs()}
+        self.assertEqual(listed, on_disk)
+
+    def test_index_count_matches_disk(self):
+        index = (SKILLS_DIR / "INDEX.md").read_text(encoding="utf-8")
+        match = re.search(r"(\d+) skills", index)
+        self.assertIsNotNone(match, "INDEX.md does not state a skill count")
+        self.assertEqual(int(match.group(1)), len(skill_dirs()))
+
+    def test_presets_reference_existing_skills_without_duplicates(self):
+        presets = sorted((ROOT / "presets").glob("*.list"))
+        self.assertGreater(len(presets), 0)
+        for preset in presets:
+            names = [
+                line.strip()
+                for line in preset.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            with self.subTest(preset=preset.name):
+                self.assertGreater(len(names), 0, "preset is empty")
+                self.assertEqual(len(names), len(set(names)), "preset has duplicates")
+                for name in names:
+                    self.assertTrue((SKILLS_DIR / name).is_dir(), f"missing skill {name}")
+
+
+class LinkAndLayoutTest(unittest.TestCase):
+    def test_relative_markdown_links_resolve(self):
+        broken = []
+        for md in ROOT.rglob("*.md"):
+            if ".git" in md.parts:
+                continue
+            text = strip_code(md.read_text(encoding="utf-8", errors="replace"))
+            for target in re.findall(r"\]\(([^)\s]+)\)", text):
+                target = target.split("#")[0].strip("<>")
+                if not target or target.startswith(("http://", "https://", "mailto:", "/")):
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9._/-]+", target):
+                    continue
+                if not (md.parent / target).exists():
+                    broken.append(f"{md.relative_to(ROOT)} -> {target}")
+        self.assertEqual(broken, [])
+
+    def test_required_repo_files_exist(self):
+        required = [
+            "README.md",
+            "LICENSE",
+            "CONTRIBUTING.md",
+            "STARTER.md",
+            "docs/core-runtime-law.md",
+            "templates/AGENTS.template.md",
+            "templates/closeout-template.md",
+            "skills/README.md",
+            "skills/INDEX.md",
+            "scripts/check.sh",
+            "scripts/install-skills.sh",
+            ".github/workflows/check.yml",
+        ]
+        for rel in required:
+            with self.subTest(path=rel):
+                self.assertTrue((ROOT / rel).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

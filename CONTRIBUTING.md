@@ -21,6 +21,7 @@ Prefer contributions that do one of these:
 - simplify overlapping wording without losing rigor
 
 ## Before submitting changes
+0. Run the tests and the self-check: `python3 -m unittest discover -s tests` and `bash scripts/check.sh`. Both must pass.
 1. Keep the always-on core small.
 2. Prefer modular docs/examples over bloating the main template.
 3. Keep claims proportional to proof.

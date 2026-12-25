@@ -307,7 +307,8 @@ Minimum enforcement for contributors and adopters:
 - `presets/*.list` — one text file per preset; add your own
 - `docs/adoption.md` — the four adoption layers, update path, and pitfalls
 - `docs/requirements.md` — tool prerequisites per preset, and the Hermes version this was tested against
-- `.github/workflows/check.yml` — runs the self-check and installs every preset on push
+- `.github/workflows/check.yml` — runs the unit tests and self-check, and installs every preset on push
+- `tests/` — stdlib unit tests: skill structure, index and preset integrity, link resolution, script behaviour (`python3 -m unittest discover -s tests`)
 - `scripts/install-skills.sh` — copy a preset into a skills directory, skip what exists, write a manifest
 - `site/index.html` — the sales page: static, one file, checkout links filled in at the bottom
 - `scripts/check.sh` — repo self-check: frontmatter names, closeout labels, links, version claims, secret/PII scan
