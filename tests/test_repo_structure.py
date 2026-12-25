@@ -35,7 +35,9 @@ EXCLUDED_DIRS = {
 
 # Referensi file pendukung skill, termasuk di subdirektori references/.
 REFERENCE_PATTERN = re.compile(
-    r"references/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.(?:md|sh|py)"
+    r"(?<![A-Za-z0-9_-])references/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+"
+    r"\.(?:md|sh|py|ya?ml|json|toml|txt|ts|tsx|js|mjs|html|css|sql|svg|png|list|service|conf|example)"
+    r"(?![A-Za-z0-9])"
 )
 
 
@@ -85,16 +87,34 @@ def strip_code(text):
 
 
 def iter_markdown_files(root):
-    """Semua file .md di bawah root, tanpa masuk direktori lokal."""
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+    """Semua file .md di bawah root, tanpa masuk direktori lokal.
+
+    Ekstensi tidak peka huruf besar. Direktori symlink diikuti, tapi
+    tiap direktori asli hanya dimasuki sekali supaya symlink melingkar
+    tidak membuat walk berputar selamanya atau menggandakan file.
+    """
+    visited = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        real = os.path.realpath(dirpath)
+        if real in visited:
+            dirnames[:] = []
+            continue
+        visited.add(real)
+        kept = []
+        for name in sorted(dirnames):
+            if name in EXCLUDED_DIRS:
+                continue
+            if os.path.realpath(os.path.join(dirpath, name)) in visited:
+                continue
+            kept.append(name)
+        dirnames[:] = kept
         for name in sorted(filenames):
-            if name.endswith(".md"):
+            if name.lower().endswith(".md"):
                 yield Path(dirpath) / name
 
 
 def relative_link_targets(text):
-    """Target link markdown yang relatif ke file ini.
+    """Target link relatif ke file ini: inline, reference-style, href HTML.
 
     Semua target relatif dikembalikan, termasuk yang memakai persen
     encoding, kurung sudut, atau karakter di luar ASCII. Hanya URL
@@ -126,13 +146,41 @@ def relative_link_targets(text):
                     break
                 chars.append(char)
             raw = "".join(chars)
-        target = raw.strip().split("#")[0].split("?")[0]
-        if not target or target.startswith(("/", "//")):
+        target = _relative_target(raw)
+        if target:
+            targets.append(target)
+    # Definisi reference-style: [label]: tujuan "judul opsional".
+    # Tujuan wajib berbentuk path atau URL (mengandung / atau ekstensi,
+    # atau kurung sudut) supaya placeholder template seperti
+    # "[ANSWER-FIRST]: state the section..." tidak dihitung link.
+    for match in re.finditer(
+        r"(?m)^ {0,3}\[(?!\^)[^\]]+\]:[ \t]*(<[^>\n]+>|\S+)", text
+    ):
+        raw = match.group(1)
+        if raw.startswith("<"):
+            target = _relative_target(raw[1:-1])
+        elif "/" in raw or re.search(r"\.[A-Za-z0-9]+$", raw.split("#")[0]):
+            target = _relative_target(raw)
+        else:
             continue
-        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
-            continue
-        targets.append(unquote(target))
+        if target:
+            targets.append(target)
+    # href HTML, kutip ganda atau tunggal.
+    for match in re.finditer(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", text):
+        target = _relative_target(match.group(1) or match.group(2) or "")
+        if target:
+            targets.append(target)
     return targets
+
+
+def _relative_target(raw):
+    """Target relatif bersih, atau None untuk skema/absolut/anchor."""
+    target = raw.strip().split("#")[0].split("?")[0]
+    if not target or target.startswith(("/", "//")):
+        return None
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
+        return None
+    return unquote(target)
 
 
 class FrontmatterParserTest(unittest.TestCase):
@@ -287,6 +335,47 @@ class LinkHelperTest(unittest.TestCase):
             "see `references/sub/file.md` and `references/top.md`"
         )
         self.assertEqual(found, ["references/sub/file.md", "references/top.md"])
+
+    def test_reference_pattern_word_boundary_and_extensions(self):
+        found = REFERENCE_PATTERN.findall(
+            "`references/config.yaml` `references/data.json` "
+            "`./references/top.md` xreferences/file.md "
+            "my-references/file.md references/file.unknownext"
+        )
+        self.assertEqual(
+            found,
+            ["references/config.yaml", "references/data.json", "references/top.md"],
+        )
+
+    def test_reference_style_and_html_href_targets_are_kept(self):
+        text = (
+            "[a][panduan] [b](docs/inline.md)\n\n"
+            "[panduan]: docs/panduan.md \"Judul\"\n"
+            "[luar]: https://example.com/x.md\n"
+            "[ANSWER-FIRST]: state the section point early\n"
+            '<a href="docs/html.md">c</a> <a href=\'docs/tunggal.md\'>d</a> '
+            '<a href="/abs.md">e</a> <a href="#anchor">f</a> '
+            '<a href="https://example.com/y.md">g</a>'
+        )
+        self.assertEqual(
+            relative_link_targets(text),
+            ["docs/inline.md", "docs/panduan.md", "docs/html.md", "docs/tunggal.md"],
+        )
+
+    def test_uppercase_extension_and_symlink_dirs_are_walked_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "UPPER.MD").write_text("# upper\n", encoding="utf-8")
+            real = root / "real"
+            real.mkdir()
+            (real / "inside.md").write_text("# inside\n", encoding="utf-8")
+            try:
+                os.symlink(real, root / "linkdir")
+                os.symlink(root, root / "loop")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink tidak tersedia")
+            found = sorted(p.name for p in iter_markdown_files(root))
+            self.assertEqual(found, ["UPPER.MD", "inside.md"])
 
 
 class LinkAndLayoutTest(unittest.TestCase):
